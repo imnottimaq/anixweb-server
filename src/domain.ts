@@ -17,6 +17,8 @@ export class DomainError extends Error {
 }
 export type EngineData = { state: WatchRoomState; commands: Array<{ key: string; at: number }> };
 export type CommandResult = { duplicate: boolean; kicked?: number; left?: number; reaction?: RoomReaction; closed?: boolean };
+export const MAX_ROOM_PARTICIPANTS = 100;
+export const DISCONNECTED_RETENTION_MS = 600_000;
 
 export function playbackPosition(state: WatchRoomState, now: number): number {
     const p = state.playback;
@@ -33,6 +35,7 @@ export class RoomEngine {
     constructor(data: EngineData, random: () => number = () => crypto.getRandomValues(new Uint32Array(1))[0] / 0x1_0000_0000) {
         this.state = structuredClone(data.state);
         this.state.chat = Array.isArray(data.state.chat) ? structuredClone(data.state.chat) : [];
+        this.state.allowParticipantPause = typeof data.state.allowParticipantPause === 'boolean' ? data.state.allowParticipantPause : true;
         this.commands = structuredClone(data.commands);
         this.random = random;
     }
@@ -42,6 +45,7 @@ export class RoomEngine {
                 protocolVersion: 2, revision: 0, roomId: input.roomId, joinCode: input.joinCode,
                 title: input.title, visibility: input.visibility, hostId: input.host.profileId,
                 media: null, mediaVersion: 0, syncEpoch: 0,
+                allowParticipantPause: true,
                 playback: { position: 0, paused: true, intent: 'paused', rate: 1, updatedAt: now },
                 barrier: null, participants: [{ ...input.host, canControl: true, connected: false,
                     viewing: false, status: 'idle', readyEpoch: null, excludedEpoch: null, disconnectedAt: now, error: null }],
@@ -114,6 +118,10 @@ export class RoomEngine {
     }
     connect(profile: Profile, now: number) {
         this.open();
+        this.pruneDisconnected(now);
+        if (this.state.participants.length >= MAX_ROOM_PARTICIPANTS && !this.state.participants.some(p => p.profileId === profile.profileId)) {
+            throw new DomainError('ROOM_FULL');
+        }
         this.state.playback.position = playbackPosition(this.state, now);
         this.state.playback.updatedAt = now;
         let participant = this.state.participants.find(p => p.profileId === profile.profileId);
@@ -155,12 +163,19 @@ export class RoomEngine {
         const key = `${profileId}:${command.commandId}`;
         if (this.commands.some(c => c.key === key)) return { duplicate: true };
         const isSocial = command.type === 'chat_message' || command.type === 'reaction';
-        const ignoresMediaVersion = isSocial || command.type === 'close_room';
+        const ignoresMediaVersion = isSocial || command.type === 'close_room' || command.type === 'set_pause_permission';
         if (!ignoresMediaVersion && command.mediaVersion !== this.state.mediaVersion) throw new DomainError('STALE_MEDIA');
         const manages = ['grant_control', 'revoke_control', 'kick', 'transfer_host'].includes(command.type);
         const controls = ['set_media', 'play', 'pause', 'seek', 'set_rate'].includes(command.type);
-        if (manages && profileId !== this.state.hostId) throw new DomainError('HOST_REQUIRED');
-        if (controls && !actor.canControl && profileId !== this.state.hostId) throw new DomainError('CONTROL_REQUIRED');
+        if ((manages || command.type === 'set_pause_permission') && profileId !== this.state.hostId) throw new DomainError('HOST_REQUIRED');
+        const isHostOrController = profileId === this.state.hostId || actor.canControl;
+        if (controls) {
+            if (!isHostOrController) {
+                if (command.type !== 'pause' || this.state.allowParticipantPause === false) {
+                    throw new DomainError('CONTROL_REQUIRED');
+                }
+            }
+        }
         if (command.type === 'close_room') {
             if (profileId !== this.state.hostId) throw new DomainError('HOST_REQUIRED');
             this.freeze(now);
@@ -228,6 +243,9 @@ export class RoomEngine {
                 this.freeze(now);
                 this.state.playback.intent = 'paused';
                 break;
+            case 'set_pause_permission':
+                this.state.allowParticipantPause = command.allow;
+                break;
             case 'seek':
                 if (!this.state.media) throw new DomainError('NO_MEDIA');
                 this.freeze(now);
@@ -284,6 +302,12 @@ export class RoomEngine {
         this.bump();
         return result;
     }
+    private pruneDisconnected(now: number): boolean {
+        const previousLength = this.state.participants.length;
+        this.state.participants = this.state.participants.filter(p => p.connected || p.profileId === this.state.hostId
+            || p.disconnectedAt === null || now < p.disconnectedAt + DISCONNECTED_RETENTION_MS);
+        return previousLength !== this.state.participants.length;
+    }
     tick(now: number) {
         if (this.state.closed) return;
         let changed = false;
@@ -291,6 +315,7 @@ export class RoomEngine {
         if (host && !host.connected && host.disconnectedAt !== null && now >= host.disconnectedAt + WAIT_MS) {
             this.chooseHost(); changed = true;
         }
+        if (this.pruneDisconnected(now)) changed = true;
         if (this.state.barrier && now >= this.state.barrier.deadline) {
             for (const p of this.blockers()) p.excludedEpoch = this.state.syncEpoch;
             this.state.barrier = null;
@@ -309,6 +334,11 @@ export class RoomEngine {
         if (this.state.emptySince !== null) deadlines.push(this.state.emptySince + EMPTY_TTL_MS);
         const host = this.state.participants.find(p => p.profileId === this.state.hostId);
         if (host && !host.connected && host.disconnectedAt !== null) deadlines.push(host.disconnectedAt + WAIT_MS);
+        for (const participant of this.state.participants) {
+            if (!participant.connected && participant.profileId !== this.state.hostId && participant.disconnectedAt !== null) {
+                deadlines.push(participant.disconnectedAt + DISCONNECTED_RETENTION_MS);
+            }
+        }
         return deadlines.length ? Math.min(...deadlines) : null;
     }
 }

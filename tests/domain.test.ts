@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { RoomEngine, playbackPosition, DomainError } from '../src/domain.ts';
-import { WAIT_MS, EMPTY_TTL_MS, parseClientMessage, parseServerMessage, type RoomCommandPayload, type RoomMedia } from '../protocol/index.ts';
+import { WAIT_MS, EMPTY_TTL_MS, parseClientMessage, parseServerMessage, isRoomState, type RoomCommandPayload, type RoomMedia } from '../protocol/index.ts';
 
 const host = { profileId: 1, login: 'Host', avatar: null };
 const guest = { profileId: 2, login: 'Guest', avatar: null };
@@ -88,8 +88,12 @@ test('room metadata retains complete media identity including dub and source', (
     assert.equal(e.state.mediaVersion, previous + 1); assert.equal(e.state.media?.dubId, 99); assert.equal(e.state.media?.sourceId, 88);
     assert.equal(e.state.playback.position, 0); assert.equal(e.state.playback.intent, 'playing');
 });
-test('unprivileged viewers cannot issue playback commands', () => {
-    const e = playing(); rejects('CONTROL_REQUIRED', () => send(e, 2, { type: 'pause', position: 0 }));
+test('unprivileged viewers cannot issue play, seek, rate, set_media or control commands', () => {
+    const e = playing();
+    rejects('CONTROL_REQUIRED', () => send(e, 2, { type: 'play', position: 0 }));
+    rejects('CONTROL_REQUIRED', () => send(e, 2, { type: 'seek', position: 10 }));
+    rejects('CONTROL_REQUIRED', () => send(e, 2, { type: 'set_rate', position: 0, rate: 1.5 }));
+    rejects('CONTROL_REQUIRED', () => send(e, 2, { type: 'set_media', media }));
     rejects('HOST_REQUIRED', () => send(e, 2, { type: 'grant_control', profileId: 2 }));
 });
 for (const visibility of ['private', 'public'] as const) test(`host can grant and revoke control in ${visibility} rooms`, () => {
@@ -188,4 +192,124 @@ test('runtime protocol validates full snapshots rather than trusting casts', () 
     const corrupt = structuredClone(message); corrupt.state.participants[0].connected = 'yes' as unknown as boolean;
     assert.throws(() => parseServerMessage(corrupt));
     assert.throws(() => parseServerMessage({ type: 'room_state', state: {}, serverTime: 0 }));
+});
+
+test('default viewer pause is allowed and freezes at authoritative projected position', () => {
+    const e = playing();
+    assert.equal(e.state.allowParticipantPause, true);
+    // Let playback advance to 3 seconds
+    assert.equal(playbackPosition(e.state, 3000), 3);
+    // Guest (actor 2, viewer) issues pause
+    send(e, 2, { type: 'pause', position: 0 }, 3000);
+    assert.equal(e.state.playback.paused, true);
+    assert.equal(e.state.playback.intent, 'paused');
+    assert.equal(e.state.playback.position, 3);
+});
+
+test('guest cannot seek via pause.position and repeated viewer pause preserves authoritative paused clock', () => {
+    const e = playing();
+    // At t=4000 (position 4), guest sends pause with a forged position = 9999
+    send(e, 2, { type: 'pause', position: 9999 }, 4000);
+    assert.equal(e.state.playback.paused, true);
+    assert.equal(e.state.playback.position, 4); // Forged position ignored!
+
+    // Repeated viewer pause at t=6000 must NOT jump, reset, or alter paused clock
+    send(e, 2, { type: 'pause', position: 1234 }, 6000);
+    assert.equal(e.state.playback.paused, true);
+    assert.equal(e.state.playback.position, 4);
+    assert.equal(playbackPosition(e.state, 8000), 4);
+});
+
+test('host can disable and re-enable pause permission; disabled denies viewers but not controllers/host', () => {
+    const e = playing();
+    // Host disables pause permission
+    send(e, 1, { type: 'set_pause_permission', allow: false });
+    assert.equal(e.state.allowParticipantPause, false);
+
+    // Unprivileged viewer pause is now denied
+    rejects('CONTROL_REQUIRED', () => send(e, 2, { type: 'pause', position: 0 }));
+
+    // Host can still pause
+    send(e, 1, { type: 'pause', position: 0 });
+    assert.equal(e.state.playback.paused, true);
+
+    // Resume playing
+    send(e, 1, { type: 'play', position: 0 });
+    assert.equal(e.state.playback.paused, false);
+
+    // Grant control to guest 2
+    send(e, 1, { type: 'grant_control', profileId: 2 });
+    assert.equal(e.state.participants[1].canControl, true);
+
+    // Controller can pause even while allowParticipantPause is false
+    send(e, 2, { type: 'pause', position: 0 });
+    assert.equal(e.state.playback.paused, true);
+
+    // Revoke control and re-enable pause permission
+    send(e, 1, { type: 'revoke_control', profileId: 2 });
+    send(e, 1, { type: 'set_pause_permission', allow: true });
+    assert.equal(e.state.allowParticipantPause, true);
+
+    // Viewer can pause again
+    send(e, 1, { type: 'play', position: 0 });
+    send(e, 2, { type: 'pause', position: 0 });
+    assert.equal(e.state.playback.paused, true);
+});
+
+test('set_pause_permission is strictly host-only even if caller has canControl', () => {
+    const e = playing();
+    // Viewer cannot change policy
+    rejects('HOST_REQUIRED', () => send(e, 2, { type: 'set_pause_permission', allow: false }));
+
+    // Controller (canControl: true, but not host) cannot change policy
+    send(e, 1, { type: 'grant_control', profileId: 2 });
+    assert.equal(e.state.participants[1].canControl, true);
+    rejects('HOST_REQUIRED', () => send(e, 2, { type: 'set_pause_permission', allow: false }));
+});
+
+test('set_pause_permission ignores mediaVersion like close_room', () => {
+    const e = playing();
+    const currentMediaVersion = e.state.mediaVersion;
+    // Sending command with stale or mismatched mediaVersion succeeds without STALE_MEDIA
+    e.command(1, { type: 'set_pause_permission', allow: false, commandId: 'pause-perm-stale', mediaVersion: 999 }, 1000);
+    assert.equal(e.state.allowParticipantPause, false);
+    assert.equal(e.state.mediaVersion, currentMediaVersion);
+});
+
+test('state restoration restores missing allowParticipantPause to true and preserves explicit false', () => {
+    const e = playing();
+    const data = e.exportData();
+    delete (data.state as any).allowParticipantPause;
+    const restoredMissing = new RoomEngine(data);
+    assert.equal(restoredMissing.state.allowParticipantPause, true);
+
+    send(e, 1, { type: 'set_pause_permission', allow: false });
+    const restoredFalse = new RoomEngine(e.exportData());
+    assert.equal(restoredFalse.state.allowParticipantPause, false);
+});
+
+test('protocol parser strictly validates boolean allow for set_pause_permission and isRoomState handles it', () => {
+    // Valid booleans
+    const validTrue = parseClientMessage({ type: 'set_pause_permission', commandId: 'c1', allow: true });
+    assert.deepEqual(validTrue, { type: 'set_pause_permission', commandId: 'c1', mediaVersion: 0, allow: true });
+    const validFalse = parseClientMessage({ type: 'set_pause_permission', commandId: 'c2', allow: false });
+    assert.deepEqual(validFalse, { type: 'set_pause_permission', commandId: 'c2', mediaVersion: 0, allow: false });
+
+    // Invalid non-boolean types rejected
+    for (const invalidAllow of ['true', 'false', 1, 0, null, undefined, {}, []]) {
+        assert.throws(() => parseClientMessage({ type: 'set_pause_permission', commandId: 'c3', allow: invalidAllow }));
+    }
+
+    // isRoomState validation
+    const e = playing();
+    const state = e.snapshot();
+    assert.equal(isRoomState(state), true);
+
+    const stateMissing = structuredClone(state);
+    delete (stateMissing as any).allowParticipantPause;
+    assert.equal(isRoomState(stateMissing), true);
+
+    const stateCorrupt = structuredClone(state);
+    (stateCorrupt as any).allowParticipantPause = 'true';
+    assert.equal(isRoomState(stateCorrupt), false);
 });

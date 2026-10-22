@@ -571,3 +571,105 @@ test('roomLifecycle: closed/empty room lifecycle and directory removal via contr
     Date.now = realDateNow;
   }
 });
+
+test('roomLifecycle: guest pause permission flow, host disabling, non-host rejection and re-enabling over WebSocket', async () => {
+  const mf = runtime();
+  try {
+    const host = await login(mf, 1);
+    const guest = await login(mf, 2);
+
+    const created = await post(mf, '/api/v2/rooms', { title: 'Pause Policy Room', visibility: 'public' }, host);
+    assert.equal(created.status, 200);
+    const { roomId, ticket: hostTicket } = await created.json() as { roomId: string; ticket: string };
+    const h = await socket(mf, roomId, hostTicket);
+    const initial = (await h.next(m => m.type === 'room_state')).state;
+    assert.equal(initial.allowParticipantPause, true);
+
+    const joinRes = await post(mf, '/api/v2/rooms/join', { roomId }, guest);
+    assert.equal(joinRes.status, 200);
+    const { ticket: guestTicket } = await joinRes.json() as { ticket: string };
+    const g = await socket(mf, roomId, guestTicket);
+    await g.next(m => m.type === 'room_state' && m.state.participants.length === 2);
+
+    // Set viewing true on both
+    let hCp = h.checkpoint();
+    send(h, 'set_viewing', { viewing: true });
+    send(g, 'set_viewing', { viewing: true });
+    await h.nextAfter(hCp, m => m.type === 'room_state' && m.state.participants.every((p: any) => p.viewing));
+
+    // Set media
+    const media = { releaseId: 10, releaseName: 'Test Media', dubId: 20, sourceId: 30, episode: 1, episodeName: 'One' };
+    hCp = h.checkpoint();
+    send(h, 'set_media', { media }, 0);
+    const mediaState = (await h.nextAfter(hCp, m => m.type === 'room_state' && m.state.mediaVersion === 1)).state;
+    const epoch = mediaState.syncEpoch;
+
+    // Both report ready
+    send(h, 'ready', { epoch }, 1);
+    send(g, 'ready', { epoch }, 1);
+
+    // Playback should be unpaused now
+    const playingState = (await g.next(m => m.type === 'room_state' && m.state.playback.paused === false)).state;
+    assert.equal(playingState.playback.paused, false);
+
+    // 1. Guest sends pause (allowed by default)
+    let hostCheckpoint = h.checkpoint();
+    const guestPauseId = send(g, 'pause', { position: 0 }, 1);
+    const guestPauseAck = await g.next(m => m.type === 'ack' && m.commandId === guestPauseId);
+    assert.ok(guestPauseAck);
+    const pausedByGuest = (await h.nextAfter(hostCheckpoint, m => m.type === 'room_state' && m.state.playback.paused === true)).state;
+    assert.equal(pausedByGuest.playback.paused, true);
+    assert.equal(pausedByGuest.playback.intent, 'paused');
+
+    // 2. Non-host attempts to disable pause permission -> HOST_REQUIRED error
+    const guestPolicyId = send(g, 'set_pause_permission', { allow: false }, 1);
+    const guestPolicyErr = await g.next(m => m.type === 'error' && m.commandId === guestPolicyId);
+    assert.equal(guestPolicyErr.code, 'HOST_REQUIRED');
+
+    // 3. Host disables pause permission
+    let guestCheckpoint = g.checkpoint();
+    const hostDisableId = send(h, 'set_pause_permission', { allow: false }, 1);
+    await h.next(m => m.type === 'ack' && m.commandId === hostDisableId);
+    const disabledState = (await g.nextAfter(guestCheckpoint, m => m.type === 'room_state' && m.state.allowParticipantPause === false)).state;
+    assert.equal(disabledState.allowParticipantPause, false);
+
+    // Host resumes playback
+    guestCheckpoint = g.checkpoint();
+    send(h, 'play', { position: 0 }, 1);
+    await g.nextAfter(guestCheckpoint, m => m.type === 'room_state' && m.state.playback.paused === false);
+
+    // 4. Guest tries to pause while disabled -> CONTROL_REQUIRED error
+    const cpGuest = g.checkpoint();
+    const guestDeniedPauseId = send(g, 'pause', { position: 0 }, 1);
+    const guestDeniedErr = await g.nextAfter(cpGuest, m => m.type === 'error' && m.commandId === guestDeniedPauseId);
+    assert.equal(guestDeniedErr.code, 'CONTROL_REQUIRED');
+
+    // 5. Host can still pause even while allowParticipantPause is false
+    guestCheckpoint = g.checkpoint();
+    const hostPauseId = send(h, 'pause', { position: 0 }, 1);
+    await h.next(m => m.type === 'ack' && m.commandId === hostPauseId);
+    const pausedByHost = (await g.nextAfter(guestCheckpoint, m => m.type === 'room_state' && m.state.playback.paused === true)).state;
+    assert.equal(pausedByHost.playback.paused, true);
+
+    // 6. Host re-enables pause permission
+    guestCheckpoint = g.checkpoint();
+    send(h, 'set_pause_permission', { allow: true }, 1);
+    const reenabledState = (await g.nextAfter(guestCheckpoint, m => m.type === 'room_state' && m.state.allowParticipantPause === true)).state;
+    assert.equal(reenabledState.allowParticipantPause, true);
+
+    // Host resumes and guest pauses successfully again
+    guestCheckpoint = g.checkpoint();
+    send(h, 'play', { position: 0 }, 1);
+    await g.nextAfter(guestCheckpoint, m => m.type === 'room_state' && m.state.playback.paused === false);
+    hostCheckpoint = h.checkpoint();
+    const secondGuestPauseId = send(g, 'pause', { position: 0 }, 1);
+    await g.next(m => m.type === 'ack' && m.commandId === secondGuestPauseId);
+    const pausedAgain = (await h.nextAfter(hostCheckpoint, m => m.type === 'room_state' && m.state.playback.paused === true)).state;
+    assert.equal(pausedAgain.playback.paused, true);
+
+    h.ws.close();
+    g.ws.close();
+  } finally {
+    await mf.dispose();
+  }
+});

@@ -34,3 +34,13 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+
+      - name: Install client dependencies
+        run: npm ci --prefix ../anixweb
+
+      - name: Install Chromium
+        working-directory: anixweb
+        run: npx playwright install chromium --with-deps
+
+      - name: Run real-browser integration tests
+        run: npm run test:browser

@@ -1,4 +1,4 @@
-import { RoomEngine, DomainError } from './domain.ts';
+import { RoomEngine, DomainError, MAX_ROOM_PARTICIPANTS } from './domain.ts';
 import type { EngineData } from './domain.ts';
 import {
   parseClientMessage,
@@ -93,8 +93,7 @@ export class RoomObject {
       }
     }
   }
-  private async persist(callerSocket?: WebSocket, callerCommandId?: string, alreadyStored = false) {
-    const engine = this.engine!;
+  private async persist(callerSocket?: WebSocket, callerCommandId?: string, alreadyStored = false, engine = this.engine!) {
     const limitsObj: Record<string, { chatWindow: number; chatCount: number; reactionWindow: number; reactionCount: number }> = {};
     const now = Date.now();
     for (const [k, v] of this.socialLimits.entries()) {
@@ -116,6 +115,8 @@ export class RoomObject {
         });
       } else await this.ctx.storage.put(values);
     }
+    // Publish the candidate only after the state and command ledger are durable.
+    this.engine = engine;
     this.dirtyDirectory = true;
     const state = engine.snapshot();
     if (previous?.barrier && !state.barrier && Date.now() >= previous.barrier.deadline) businessLog('wait_timeout', { roomId: state.roomId });
@@ -181,6 +182,7 @@ export class RoomObject {
         const { profile, code } = await request.json() as { profile: Profile; code?: string };
         const state = this.engine.snapshot();
         if (state.visibility !== 'public' && code !== state.joinCode && !state.participants.some(p => p.profileId === profile.profileId)) return json({ code: 'INVITE_REQUIRED' }, 403);
+        if (state.participants.length >= MAX_ROOM_PARTICIPANTS && !state.participants.some(p => p.profileId === profile.profileId)) return json({ code: 'ROOM_FULL' }, 409);
         const ticket = crypto.randomUUID();
         await this.ctx.storage.put(`ticket:${ticket}`, { profile, expiresAt: now + 30_000 } satisfies Ticket);
         await this.persist();
@@ -192,7 +194,9 @@ export class RoomObject {
         const ticket = await this.ctx.storage.get<Ticket>(`ticket:${ticketId}`);
         await this.ctx.storage.delete(`ticket:${ticketId}`);
         if (!ticket || ticket.expiresAt <= now) return json({ code: 'INVALID_TICKET' }, 401);
-        this.engine.connect(ticket.profile, now);
+        const nextEngine = new RoomEngine(this.engine.exportData());
+        try { nextEngine.connect(ticket.profile, now); }
+        catch (error) { if (error instanceof DomainError && error.code === 'ROOM_FULL') return json({ code: error.code }, 409); throw error; }
         const pair = new WebSocketPair(), client = pair[0], server = pair[1];
         server.serializeAttachment({
           profileId: ticket.profile.profileId,
@@ -207,7 +211,7 @@ export class RoomObject {
         } satisfies Attachment);
         this.ctx.acceptWebSocket(server);
         this.closeProfile(ticket.profile.profileId, 'session_replaced', server);
-        await this.persist(); this.broadcast();
+        await this.persist(undefined, undefined, false, nextEngine); this.broadcast();
         businessLog('connected', { roomId: this.engine.state.roomId });
         return new Response(null, { status: 101, webSocket: client });
       }
@@ -442,12 +446,13 @@ export class RoomObject {
             return;
           }
         }
-        const result = this.engine.command(attachment.profileId, message, now);
+        const nextEngine = new RoomEngine(this.engine.exportData());
+        const result = nextEngine.command(attachment.profileId, message, now);
         if (result.closed) {
-          await this.persist(socket, commandId);
+          await this.persist(socket, commandId, false, nextEngine);
           return;
         }
-        await this.persist();
+        await this.persist(undefined, undefined, false, nextEngine);
         if (result.duplicate) {
           this.send(socket, { type: 'ack', commandId, revision: this.engine.snapshot().revision });
           return;
@@ -791,7 +796,6 @@ export class RoomDirectory {
           room: isPublic ? {
             roomId: state.roomId,
             title: state.title,
-            hostId: state.hostId,
             media: state.media,
             participants: state.participants.filter(p => p.connected).length,
           } : null,
@@ -867,7 +871,9 @@ export class RoomDirectory {
       for (const cKey of canonicalKeys) {
         const entry = canonicalMap.get(cKey);
         if (entry && entry.room && entry.expiresAt > now) {
-          rooms.push(entry.room);
+          // Project legacy entries too: old stored rows may still contain hostId.
+          const { roomId, title, media, participants } = entry.room;
+          rooms.push({ roomId, title, media, participants });
         }
       }
 

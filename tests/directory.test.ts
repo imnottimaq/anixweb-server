@@ -197,6 +197,7 @@ test('RoomDirectory: >40 public rooms mixed with private rooms paginate without 
     const res = await directory.fetch(req(url));
     assert.equal(res.status, 200);
     const body = await res.json() as { rooms: PublicRoom[]; cursor: string | null };
+    assert.ok(body.rooms.every(room => !Object.hasOwn(room, 'hostId')));
 
     if (pageCount === 1) {
       assert.equal(body.rooms.length, 20);

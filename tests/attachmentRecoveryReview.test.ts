@@ -41,12 +41,65 @@ async function fixture() {
             return object.fetch(new Request('https://internal/attachment-commit',{method:'POST',headers:{'X-Profile':JSON.stringify(host),'content-type':mime,'X-Attachment-Kind':'image','X-Attachment-Name':'test.png','X-Attachment-Upload-Id':id,'X-Attachment-Text':encodeURIComponent(text)},body:PNG}));
         },
         async sendText(){await object.webSocketMessage(ws,JSON.stringify({type:'chat_message',text:'Evicts old image',commandId:'evict-review',mediaVersion:0}));},
+        async command(payload: Record<string, unknown>) { await object.webSocketMessage(ws, JSON.stringify({ commandId: 'failure-review', mediaVersion: 0, ...payload })); },
         async close() {await object.webSocketMessage(ws,JSON.stringify({type:'close_room',commandId:'close-review',mediaVersion:0}));},
         async retryAlarm(){await object.alarm();},
         async disconnect(){socketsPresent=false;await object.webSocketClose(ws);},
         async recreate(){object=new RoomObject(ctx,env);await ready;},
     };
 }
+for (const payload of [
+    { type: 'chat_message', text: 'Must be durable' },
+    { type: 'reaction', emoji: 'heart' },
+    { type: 'set_pause_permission', allow: false },
+]) {
+    test(`failed ${payload.type} commit cannot be acknowledged as a duplicate on retry`, async () => {
+        const f = await fixture();
+        f.fault('engine-write');
+        await f.command(payload);
+        assert.ok(f.received.some(message => message.type === 'error' && message.code === 'INTERNAL_ERROR'));
+        assert.ok(!f.received.some(message => message.type === 'ack'));
+        assert.ok(!(f.data.get('engine') as EngineData).commands.some(c => c.key === '1:failure-review'));
+        f.received.length = 0;
+        await f.command(payload);
+        assert.ok(f.received.some(message => message.type === 'ack'));
+        assert.equal((f.data.get('engine') as EngineData).commands.filter(c => c.key === '1:failure-review').length, 1);
+        if (payload.type === 'chat_message') assert.equal((f.data.get('engine') as EngineData).state.chat?.length, 1);
+        await f.recreate();
+        f.received.length = 0;
+        await f.command(payload);
+        assert.ok(f.received.some(message => message.type === 'ack'));
+        assert.ok(!f.received.some(message => message.type === 'reaction'));
+        assert.equal((f.data.get('engine') as EngineData).commands.filter(c => c.key === '1:failure-review').length, 1);
+    });
+}
+
+test('failed close commit leaves the room usable and the same close command can be retried', async () => {
+    const f = await fixture();
+    f.fault('engine-write');
+    await f.command({ type: 'close_room' });
+    assert.ok(!f.received.some(message => message.type === 'ack' || message.type === 'room_closed'));
+    assert.equal((await f.upload('after-failed-close')).status, 200);
+    f.received.length = 0;
+    await f.command({ type: 'close_room' });
+    assert.ok(f.received.some(message => message.type === 'ack'));
+    assert.equal((await f.upload('after-confirmed-close')).status, 410);
+});
+
+test('failed text-message eviction preserves the image and retries the same command durably', async () => {
+    const f = await fixture();
+    const image = (await (await f.upload()).json()).message;
+    await f.seedMessages(49);
+    f.fault('engine-write');
+    await f.sendText();
+    assert.ok(!f.received.some(message => message.type === 'ack'));
+    assert.ok(f.data.has(`att:meta:${image.attachment.id}`));
+    assert.equal((f.data.get('engine') as EngineData).state.chat?.length, 50);
+    await f.sendText();
+    assert.ok(f.received.some(message => message.type === 'ack'));
+    assert.ok(!f.data.has(`att:meta:${image.attachment.id}`));
+    assert.equal((f.data.get('engine') as EngineData).state.chat?.length, 50);
+});
 for(const failure of ['attachment-write','engine-write'] as const) {
     test(`attachment atomicity: ${failure} failure creates no orphan and retry creates exactly one message`,async()=>{
         const f=await fixture();f.fault(failure);

@@ -45,6 +45,19 @@ jobs:
       - name: Run unit & integration tests
         run: npm test
 
+      - name: Typecheck and build
+        run: npm run build
+
+      - name: Install client dependencies
+        run: npm ci --prefix ../anixweb
+
+      - name: Install Chromium
+        working-directory: anixweb
+        run: npx playwright install chromium --with-deps
+
+      - name: Run real-browser integration tests
+        run: npm run test:browser
+
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@v3
         with:

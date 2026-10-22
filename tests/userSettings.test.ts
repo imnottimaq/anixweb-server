@@ -222,7 +222,7 @@ test('userSettings: missing or invalid credentials / session token handling', as
     assert.equal((await expiredPost.json() as { code: string }).code, 'SESSION_INVALID');
 
     // 5. Tampered signature on GET and POST
-    const tamperedSig = sig.slice(0, -1) + (sig.endsWith('Z') ? 'Y' : 'Z');
+    const tamperedSig = (sig[0] === 'Z' ? 'Y' : 'Z') + sig.slice(1);
     const tamperedToken = `${payload}.${tamperedSig}`;
 
     const tamperedGet = await mf.dispatchFetch('http://localhost/api/v2/user/settings', {

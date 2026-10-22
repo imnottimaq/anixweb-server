@@ -238,6 +238,23 @@ test('two real browsers: seven-second wait, late catch-up, room controls, naviga
         console.log('Browser fixture: late viewer media clock converged.');
         await mkdir('test-results', { recursive: true });
         await h.page.screenshot({ path: 'test-results/player-browser.png', fullPage: true });
+        // A viewer can pause everyone, but cannot resume without full controls.
+        await g.page.getByRole('button', { name: 'Pause', exact: true }).click();
+        await waitFor(() => h.state()?.playback.intent === 'paused' && g.state()?.playback.paused, 'viewer UI pause propagates');
+        assert.equal(await g.page.getByRole('button', { name: 'Play', exact: true }).isDisabled(), true);
+        await h.page.getByRole('button', { name: 'Play', exact: true }).click();
+        await waitFor(() => h.state()?.playback.intent === 'playing' && !g.state()?.playback.paused, 'host resumes after viewer pause');
+        await h.page.locator('button[aria-controls="watch-room-panel"]').click();
+        await h.page.getByRole('tab', { name: /Members/ }).click();
+        const pausePermission = h.page.getByRole('checkbox', { name: 'Everyone can pause' });
+        await pausePermission.locator('..').click();
+        await waitFor(() => g.state()?.allowParticipantPause === false, 'host pause restriction broadcasts');
+        assert.equal(await g.page.getByRole('button', { name: 'Pause', exact: true }).isDisabled(), true);
+        await pausePermission.locator('..').click();
+        await waitFor(() => g.state()?.allowParticipantPause === true, 'host restores viewer pause');
+        assert.equal(await g.page.getByRole('button', { name: 'Pause', exact: true }).isEnabled(), true);
+        await h.page.locator('button[aria-controls="watch-room-panel"]').click();
+        console.log('Browser fixture: viewer UI pause and host permission toggle verified.');
         // This command uses the actual React control, not the raw test socket.
         await h.page.getByRole('button', { name: 'Pause', exact: true }).click();
         await waitFor(() => h.state()?.playback.intent === 'paused' && g.state()?.playback.paused, 'UI pause propagates');
@@ -265,7 +282,9 @@ test('two real browsers: seven-second wait, late catch-up, room controls, naviga
         await h.page.getByRole('button', { name: 'Pause', exact: true }).click();
         await waitFor(() => h.state()?.playback.intent === 'paused', 'HLS pause');
         await h.page.getByRole('button', { name: 'Room', exact: true }).click();
-        assert.equal(await h.page.locator('#watch-room-panel header h2').evaluate(title => getComputedStyle(title).color), 'rgb(244, 245, 247)', 'room panel stays readable in the light app theme');
+        assert.equal(await h.page.locator('#watch-room-panel header h2').evaluate(title => getComputedStyle(title).color), 'rgb(29, 31, 36)', 'room panel inherits dark text in the light app theme');
+        assert.equal(await h.page.locator('#watch-room-panel aside').evaluate(panel => getComputedStyle(panel).backgroundColor), 'rgb(247, 248, 250)', 'room panel inherits the light app surface');
+        await h.page.getByRole('tab', { name: /Members/ }).click();
         await h.page.getByLabel('Actions for viewer2').click();
         await h.page.getByRole('button', { name: 'Transfer host', exact: true }).click();
         const transferDialog = h.page.getByRole('dialog', { name: 'Make viewer2 the host?' });

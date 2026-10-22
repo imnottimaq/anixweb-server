@@ -9,5 +9,8 @@
     { "name": "DIRECTORY", "class_name": "RoomDirectory" }
   ] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomObject", "RoomDirectory"] }],
-  "observability": { "enabled": false }
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false }
+  }
 }

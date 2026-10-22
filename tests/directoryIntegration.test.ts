@@ -225,6 +225,7 @@ test('directoryIntegration: batch migration across multiple stages (rooms, limit
   assert.equal(listRes.status, 200);
   const listJson = await listRes.json() as { rooms: PublicRoom[]; cursor: string | null };
   assert.equal(listJson.rooms.length, 20); // First page of 20
+  assert.ok(listJson.rooms.every(room => !Object.hasOwn(room, 'hostId')), 'Legacy public entries must not expose stable host identities');
   assert.ok(listJson.cursor); // Has next cursor
 });
 

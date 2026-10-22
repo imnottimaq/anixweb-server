@@ -88,13 +88,18 @@ export default {
         return response;
       } else if (/^\/api\/v2\/rooms\/[a-f0-9-]{36}\/attachments$/.test(path) && request.method === 'POST') {
         const roomId = path.split('/')[4]!;
+        const profile = await verifySession(request, env);
+        // Count all attempts, including invalid media and idempotent retries,
+        // before reading bytes or invoking the room. Accepted uploads retain
+        // their separate per-room 10/min quota.
+        await internal(directory(env), '/limit', { key: `upload-ip:${request.headers.get('CF-Connecting-IP') ?? 'local'}`, max: 60 });
+        await internal(directory(env), '/limit', { key: `upload-profile:${profile.profileId}`, max: 30 });
         if (Number(request.headers.get('Content-Length')) > MAX_ATTACHMENT_BYTES) {
-          // Drain without retaining bytes before rejecting. An early HTTP
-          // response can otherwise reset an upload still being sent by the client.
-          await readBoundedStream(request.body, 0).catch(() => {});
+          // A bounded, non-retaining read lets near-limit requests finish sending
+          // before the JSON 413, without accepting arbitrarily large bodies.
+          await readBoundedStream(request.body, MAX_ATTACHMENT_BYTES, { signal: request.signal, discard: true }).catch(() => {});
           throw new HttpError(413, 'BODY_TOO_LARGE');
         }
-        const profile = await verifySession(request, env);
         const kind = request.headers.get('X-Attachment-Kind');
         if (kind !== 'image' && kind !== 'voice') throw new HttpError(400, 'INVALID_KIND');
         const uploadId = request.headers.get('X-Attachment-Upload-Id');
@@ -103,7 +108,7 @@ export default {
         const room = env.ROOMS.get(env.ROOMS.idFromName(roomId));
         await internal(room, '/attachment-precheck', { profileId: profile.profileId });
 
-        const bytes = await readBoundedStream(request.body, MAX_ATTACHMENT_BYTES);
+        const bytes = await readBoundedStream(request.body, MAX_ATTACHMENT_BYTES, { signal: request.signal });
 
         const commitHeaders = new Headers();
         commitHeaders.set('X-Profile', JSON.stringify(profile));
@@ -147,6 +152,7 @@ export default {
       for (const [name, value] of Object.entries(cors)) response.headers.set(name, value);
       return response;
     } catch (error) {
+      void request.body?.cancel().catch(() => {});
       const failure = error instanceof HttpError ? error : new HttpError(500, 'INTERNAL_ERROR');
       businessLog('http_rejected', { code: failure.code, status: failure.status });
       const response = json({ code: failure.code, message: failure.code }, failure.status);

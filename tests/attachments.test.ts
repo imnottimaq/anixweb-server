@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import {
@@ -26,13 +27,27 @@ import {
 const origin = 'http://localhost:5173';
 const secret = 'integration-secret-at-least-thirty-two-characters';
 const bundle = await build({ entryPoints: ['src/worker.ts'], bundle: true, write: false, format: 'esm', platform: 'browser' });
+// Windows may assign port 0 to a Fetch-blocked port (for example 6000).
+// Use a verified available port above the restricted port range for native HTTP.
+const httpPort = await (async () => {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const port = 20_000 + Math.floor(Math.random() * 40_000);
+    const probe = createServer();
+    const available = await new Promise<boolean>((resolve, reject) => {
+      probe.once('error', error => error.code === 'EADDRINUSE' || error.code === 'EACCES' ? resolve(false) : reject(error));
+      probe.listen(port, '127.0.0.1', () => probe.close(error => error ? reject(error) : resolve(true)));
+    });
+    if (available) return port;
+  }
+  throw new Error('Could not allocate a safe attachment-test HTTP port');
+})();
 
 function runtime() {
   return new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: bundle.outputFiles[0].text,
     compatibilityDate: '2026-10-07',
-    port: 0,
+    port: httpPort,
     bindings: { SESSION_SECRET: secret, ALLOWED_ORIGINS: origin },
     durableObjects: {
       ROOMS: { className: 'RoomObject', useSQLite: true },
@@ -528,6 +543,22 @@ test('attachments: durable idempotency retry, conflict detection, and rate limit
   } finally {
     await mf.dispose();
   }
+});
+
+test('attachments: invalid media attempts consume ingress quota before further bodies reach the room', async () => {
+  const mf = runtime();
+  try {
+    const session = await login(mf, 1);
+    const room = await createRoom(mf, session);
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const response = await upload(mf, room.roomId, session, new Uint8Array(64), { kind: 'image', name: 'invalid.png' });
+      assert.equal(response.status, 415, `Invalid attempt ${attempt + 1}`);
+      await response.text();
+    }
+    const response = await upload(mf, room.roomId, session, makePng(100), { kind: 'image', name: 'valid.png' });
+    assert.equal(response.status, 429);
+    assert.equal((await response.json()).code, 'RATE_LIMITED');
+  } finally { await mf.dispose(); }
 });
 
 test('attachments: cleanEvictedAttachments deletes chunks and metadata of evicted messages', async () => {

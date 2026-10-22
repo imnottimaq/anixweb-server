@@ -123,28 +123,45 @@ export function sniffMimeType(bytes: Uint8Array): { mimeType: string; kind: Room
  * Reads an incoming stream with a strict byte limit.
  * Does not trust Content-Length header.
  */
-export async function readBoundedStream(stream: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Uint8Array> {
+export async function readBoundedStream(stream: ReadableStream<Uint8Array> | null, maxBytes: number, options: { signal?: AbortSignal; discard?: boolean } = {}): Promise<Uint8Array> {
     if (!stream) throw new HttpError(400, 'EMPTY_ATTACHMENT');
+    const { signal, discard = false } = options;
     const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
     let totalLength = 0;
+    let timedOut = false;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    const timeout = setTimeout(() => { timedOut = true; cancel(); }, 30_000);
+    signal?.addEventListener('abort', cancel, { once: true });
 
     try {
+        if (signal?.aborted) cancel();
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
                 totalLength += value.byteLength;
-                // Retain at most maxBytes. Drain/discard excess input so the
-                // HTTP connection can deliver a complete JSON 413 response.
-                if (totalLength <= maxBytes) chunks.push(value);
+                if (totalLength <= maxBytes) { if (!discard) chunks.push(value); }
+                else {
+                    // A short bounded drain permits a clean JSON 413 for small
+                    // overages without waiting for an attacker-controlled EOF.
+                    chunks.length = 0;
+                    drainTimer ??= setTimeout(cancel, 100);
+                    if (totalLength > maxBytes + 64 * 1024) { cancel(); break; }
+                }
             }
         }
         if (totalLength > maxBytes) throw new HttpError(413, 'BODY_TOO_LARGE');
+        if (signal?.aborted) throw new HttpError(400, 'READ_ERROR');
+        if (timedOut) throw new HttpError(408, 'UPLOAD_TIMEOUT');
     } catch (err) {
         if (err instanceof HttpError) throw err;
         throw new HttpError(400, 'READ_ERROR');
     } finally {
+        clearTimeout(timeout);
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+        signal?.removeEventListener('abort', cancel);
         reader.releaseLock();
     }
 
@@ -152,6 +169,7 @@ export async function readBoundedStream(stream: ReadableStream<Uint8Array> | nul
         throw new HttpError(400, 'EMPTY_ATTACHMENT');
     }
 
+    if (discard) return new Uint8Array();
     const combined = new Uint8Array(totalLength);
     let offset = 0;
     for (const chunk of chunks) {

@@ -240,153 +240,157 @@ export async function handleProxyRequest(request: Request, env: Env): Promise<Re
     upstreamHeaders.set('User-Agent', ANIXART_APP_USER_AGENT);
   }
 
-  // Upstream timeout & signal linking
-  let signal: AbortSignal;
+  // Bound the wait for headers across redirects, not the media stream lifetime.
+  const headerController = new AbortController();
+  const signal = AbortSignal.any([request.signal, headerController.signal]);
+  const headerTimer = setTimeout(() => headerController.abort(new DOMException('Upstream headers timed out', 'TimeoutError')), 15_000);
+
   try {
-    signal = AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]);
-  } catch {
-    signal = AbortSignal.timeout(15_000);
-  }
+    let currentUrl = targetUrl;
+    let redirectCount = 0;
+    const maxRedirects = 5;
+    const visitedUrls = new Set<string>([currentUrl.toString()]);
+    let upstreamResponse: Response;
 
-  let currentUrl = targetUrl;
-  let redirectCount = 0;
-  const maxRedirects = 5;
-  const visitedUrls = new Set<string>([currentUrl.toString()]);
-  let upstreamResponse: Response;
+    while (true) {
+      const upstreamRequest = new Request(currentUrl.toString(), {
+        method: request.method,
+        headers: upstreamHeaders,
+        body: bodyBytes ?? undefined,
+        redirect: 'manual',
+        signal,
+      });
 
-  while (true) {
-    const upstreamRequest = new Request(currentUrl.toString(), {
-      method: request.method,
-      headers: upstreamHeaders,
-      body: bodyBytes ?? undefined,
-      redirect: 'manual',
-      signal,
-    });
+      try {
+        const hopHostname = currentUrl.hostname.toLowerCase();
+        const testFetcher = (hopHostname === 'api-s.anixsekai.com' ? env.ANIXART_TEST : undefined)
+          ?? env.PROXY_TEST
+          ?? (hopHostname === 'kodikplayer.com' ? env.KODIK_TEST : undefined);
 
-    try {
-      const hopHostname = currentUrl.hostname.toLowerCase();
-      const testFetcher = (hopHostname === 'api-s.anixsekai.com' ? env.ANIXART_TEST : undefined)
-        ?? env.PROXY_TEST
-        ?? (hopHostname === 'kodikplayer.com' ? env.KODIK_TEST : undefined);
-
-      if (testFetcher) {
-        upstreamResponse = await testFetcher.fetch(upstreamRequest);
-      } else {
-        upstreamResponse = await fetch(upstreamRequest);
+        if (testFetcher) {
+          upstreamResponse = await testFetcher.fetch(upstreamRequest);
+        } else {
+          upstreamResponse = await fetch(upstreamRequest);
+        }
+      } catch (err: unknown) {
+        const errorName = err && typeof err === 'object' && 'name' in err ? (err as { name: string }).name : '';
+        const reasonName = signal.aborted && signal.reason && typeof signal.reason === 'object' && 'name' in signal.reason ? (signal.reason as { name: string }).name : '';
+        if (errorName === 'TimeoutError' || reasonName === 'TimeoutError') {
+          return proxyError(504, 'UPSTREAM_TIMEOUT', proxyCors);
+        }
+        return proxyError(502, 'UPSTREAM_ERROR', proxyCors);
       }
-    } catch (err: unknown) {
-      const errorName = err && typeof err === 'object' && 'name' in err ? (err as { name: string }).name : '';
-      const reasonName = signal.aborted && signal.reason && typeof signal.reason === 'object' && 'name' in signal.reason ? (signal.reason as { name: string }).name : '';
-      if (errorName === 'TimeoutError' || reasonName === 'TimeoutError') {
-        return proxyError(504, 'UPSTREAM_TIMEOUT', proxyCors);
+
+      const isRedirect = [301, 302, 303, 307, 308].includes(upstreamResponse.status) ||
+        (upstreamResponse.type as string) === 'opaqueredirect';
+
+      if (!isRedirect) {
+        break;
       }
+      void upstreamResponse.body?.cancel().catch(() => {});
+
+      // Agent / API POST protection: no mutation retries/replays
+      if (request.method === 'POST') {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      if ((upstreamResponse.type as string) === 'opaqueredirect') {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      const locationHeader = upstreamResponse.headers.get('location');
+      if (!locationHeader) {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      redirectCount++;
+      if (redirectCount > maxRedirects) {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(locationHeader, currentUrl);
+      } catch {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      if (
+        nextUrl.protocol !== 'https:' ||
+        nextUrl.username ||
+        nextUrl.password ||
+        (nextUrl.port !== '' && nextUrl.port !== '443')
+      ) {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      const nextHostname = nextUrl.hostname.toLowerCase();
+      const currentHostname = currentUrl.hostname.toLowerCase();
+
+      // Cross-host agent redirects must stay blocked
+      if (isAgent && nextHostname !== currentHostname) {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      // Approved destination policy
+      if (!isApprovedRedirectDestination(nextHostname)) {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+
+      // Prevent redirect loops
+      const nextUrlStr = nextUrl.toString();
+      if (visitedUrls.has(nextUrlStr)) {
+        return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+      }
+      visitedUrls.add(nextUrlStr);
+
+      currentUrl = nextUrl;
+    }
+
+    // Upstream server errors return fixed error codes without leaking details
+    if (upstreamResponse.status === 504) {
+      void upstreamResponse.body?.cancel().catch(() => {});
+      return proxyError(504, 'UPSTREAM_TIMEOUT', proxyCors);
+    }
+    if (upstreamResponse.status >= 500) {
+      void upstreamResponse.body?.cancel().catch(() => {});
       return proxyError(502, 'UPSTREAM_ERROR', proxyCors);
     }
 
-    const isRedirect = [301, 302, 303, 307, 308].includes(upstreamResponse.status) ||
-      (upstreamResponse.type as string) === 'opaqueredirect';
-
-    if (!isRedirect) {
-      break;
+    // Build stream response
+    const responseHeaders = new Headers();
+    for (const name of COPY_RESPONSE_HEADERS) {
+      const val = upstreamResponse.headers.get(name);
+      if (val !== null) {
+        responseHeaders.set(name, val);
+      }
     }
 
-    // Agent / API POST protection: no mutation retries/replays
-    if (request.method === 'POST') {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
+    responseHeaders.set('X-Upstream-URL', currentUrl.toString());
+
+    if (currentUrl.hostname.toLowerCase() === 'api-s.anixsekai.com' || isAgent) {
+      responseHeaders.set('Cache-Control', 'no-store');
+    } else {
+      const cc = upstreamResponse.headers.get('cache-control');
+      if (cc !== null) {
+        responseHeaders.set('Cache-Control', cc);
+      }
     }
 
-    if ((upstreamResponse.type as string) === 'opaqueredirect') {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-
-    const locationHeader = upstreamResponse.headers.get('location');
-    if (!locationHeader) {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-
-    redirectCount++;
-    if (redirectCount > maxRedirects) {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-
-    let nextUrl: URL;
-    try {
-      nextUrl = new URL(locationHeader, currentUrl);
-    } catch {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-
-    if (
-      nextUrl.protocol !== 'https:' ||
-      nextUrl.username ||
-      nextUrl.password ||
-      (nextUrl.port !== '' && nextUrl.port !== '443')
-    ) {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-
-    const nextHostname = nextUrl.hostname.toLowerCase();
-    const currentHostname = currentUrl.hostname.toLowerCase();
-
-    // Cross-host agent redirects must stay blocked
-    if (isAgent && nextHostname !== currentHostname) {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-
-    // Approved destination policy
-    if (!isApprovedRedirectDestination(nextHostname)) {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-
-    // Prevent redirect loops
-    const nextUrlStr = nextUrl.toString();
-    if (visitedUrls.has(nextUrlStr)) {
-      return proxyError(502, 'PROXY_REDIRECT_BLOCKED', proxyCors);
-    }
-    visitedUrls.add(nextUrlStr);
-
-    currentUrl = nextUrl;
-  }
-
-  // Upstream server errors return fixed error codes without leaking details
-  if (upstreamResponse.status === 504) {
-    return proxyError(504, 'UPSTREAM_TIMEOUT', proxyCors);
-  }
-  if (upstreamResponse.status >= 500) {
-    return proxyError(502, 'UPSTREAM_ERROR', proxyCors);
-  }
-
-  // Build stream response
-  const responseHeaders = new Headers();
-  for (const name of COPY_RESPONSE_HEADERS) {
-    const val = upstreamResponse.headers.get(name);
-    if (val !== null) {
+    for (const [name, val] of Object.entries(proxyCors)) {
       responseHeaders.set(name, val);
     }
+
+    const responseBody = (upstreamResponse.status === 204 || upstreamResponse.status === 304 || request.method === 'HEAD' || !upstreamResponse.body)
+      ? null
+      : upstreamResponse.body;
+
+    return new Response(responseBody, {
+      status: upstreamResponse.status,
+      statusText: upstreamResponse.statusText,
+      headers: responseHeaders,
+    });
+  } finally {
+    clearTimeout(headerTimer);
   }
-
-  responseHeaders.set('X-Upstream-URL', currentUrl.toString());
-
-  if (currentUrl.hostname.toLowerCase() === 'api-s.anixsekai.com' || isAgent) {
-    responseHeaders.set('Cache-Control', 'no-store');
-  } else {
-    const cc = upstreamResponse.headers.get('cache-control');
-    if (cc !== null) {
-      responseHeaders.set('Cache-Control', cc);
-    }
-  }
-
-  for (const [name, val] of Object.entries(proxyCors)) {
-    responseHeaders.set(name, val);
-  }
-
-  const responseBody = (upstreamResponse.status === 204 || upstreamResponse.status === 304 || request.method === 'HEAD' || !upstreamResponse.body)
-    ? null
-    : upstreamResponse.body;
-
-  return new Response(responseBody, {
-    status: upstreamResponse.status,
-    statusText: upstreamResponse.statusText,
-    headers: responseHeaders,
-  });
 }
