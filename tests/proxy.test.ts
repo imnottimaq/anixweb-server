@@ -191,7 +191,18 @@ test('proxy: header forwarding rules and User-Agent handling', async () => {
     assert.equal((capturedReq as Request).headers.get('If-None-Match'), 'etag456');
     assert.equal((capturedReq as Request).headers.get('If-Modified-Since'), 'Wed, 21 Oct 2025 07:28:00 GMT');
 
-    // Test /corsproxy: must NOT set User-Agent and must NOT forward incoming User-Agent
+    const loginUrl = `http://localhost/corsproxy?url=${encodeURIComponent('https://api-s.anixsekai.com/auth/signIn')}`;
+    capturedReq = null;
+    const loginRes = await mf.dispatchFetch(loginUrl, {
+      method: 'POST',
+      headers: { Origin: origin, 'User-Agent': 'Mozilla/5.0 Client', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'login=test&password=example',
+    });
+    assert.equal(loginRes.status, 200);
+    assert.ok(capturedReq);
+    assert.equal((capturedReq as Request).headers.get('User-Agent'), ANIXART_APP_USER_AGENT);
+
+    // CORS requests to media hosts must not receive either User-Agent.
     capturedReq = null;
     const corsUrl = `http://localhost/corsproxy?url=${encodeURIComponent('https://kodikplayer.com/segment.ts')}`;
     const corsRes = await mf.dispatchFetch(corsUrl, {
@@ -206,6 +217,25 @@ test('proxy: header forwarding rules and User-Agent handling', async () => {
     assert.ok(capturedReq);
     assert.equal((capturedReq as Request).headers.get('User-Agent'), null);
     assert.equal((capturedReq as Request).headers.get('Range'), 'bytes=500-1000');
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('proxy: corsproxy applies the Anixart User-Agent only on API hops', async () => {
+  const mf = runtime();
+  try {
+    const agents: (string | null)[] = [];
+    currentHandler = async req => {
+      agents.push(req.headers.get('User-Agent'));
+      return agents.length === 1
+        ? Response.redirect('https://kodikplayer.com/segment.ts')
+        : new Response('ok');
+    };
+    const url = `http://localhost/corsproxy?url=${encodeURIComponent('https://api-s.anixsekai.com/test')}`;
+    const response = await mf.dispatchFetch(url, { headers: { Origin: origin } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(agents, [ANIXART_APP_USER_AGENT, null]);
   } finally {
     await mf.dispose();
   }

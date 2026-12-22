@@ -236,10 +236,6 @@ export async function handleProxyRequest(request: Request, env: Env): Promise<Re
     }
   }
 
-  if (isAgent) {
-    upstreamHeaders.set('User-Agent', ANIXART_APP_USER_AGENT);
-  }
-
   // Bound the wait for headers across redirects, not the media stream lifetime.
   const headerController = new AbortController();
   const signal = AbortSignal.any([request.signal, headerController.signal]);
@@ -261,8 +257,12 @@ export async function handleProxyRequest(request: Request, env: Env): Promise<Re
         signal,
       });
 
+      const hopHostname = currentUrl.hostname.toLowerCase();
+      if (isAgent || hopHostname === 'api-s.anixsekai.com') {
+        upstreamRequest.headers.set('User-Agent', ANIXART_APP_USER_AGENT);
+      }
+
       try {
-        const hopHostname = currentUrl.hostname.toLowerCase();
         const testFetcher = (hopHostname === 'api-s.anixsekai.com' ? env.ANIXART_TEST : undefined)
           ?? env.PROXY_TEST
           ?? (hopHostname === 'kodikplayer.com' ? env.KODIK_TEST : undefined);
