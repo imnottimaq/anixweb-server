@@ -151,30 +151,17 @@ test('two real browsers: seven-second wait, late catch-up, room controls, naviga
                     constructor(...args) { super(...args); window.__roomSocket = this; }
                 };
             }, { id });
-            await context.route('https://api-s.anixsekai.com/**', async route => {
-                const targetUrl = route.request().url();
-                const path = new URL(targetUrl).pathname;
-                if (path.startsWith('/episode/') && id === 2 && holdGuest) {
-                    await guestGate;
-                }
-                const { host: _host, origin: _origin, ...forwardHeaders } = route.request().headers();
-                const proxyUrl = `${backend}/corsproxy?url=${encodeURIComponent(targetUrl)}`;
-                const response = await fetch(proxyUrl, {
-                    method: route.request().method(),
-                    headers: {
-                        ...forwardHeaders,
-                        Origin: origin,
-                    },
-                    body: route.request().postDataBuffer() ?? undefined,
+            if (id === 2) {
+                // Delay the guest's episode lookup while still exercising the real Worker proxy.
+                await context.route(url => {
+                    if (url.origin !== backend || url.pathname !== '/corsproxy') return false;
+                    const target = url.searchParams.get('url');
+                    return target?.startsWith('https://api-s.anixsekai.com/episode/') ?? false;
+                }, async route => {
+                    if (holdGuest) await guestGate;
+                    await route.continue();
                 });
-                const body = await response.arrayBuffer();
-                const headers = Object.fromEntries(response.headers.entries());
-                await route.fulfill({
-                    status: response.status,
-                    headers,
-                    body: Buffer.from(body),
-                });
-            });
+            }
             await context.route('https://aniliberty.top/**', route => route.fulfill({ json: {
                 episodes: [1, 2].map(ordinal => ({ ordinal, hls_1080: ordinal === 2 ? `${origin}/__fixtures__/hls/playlist.m3u8?quality=1080` : `${origin}/__fixtures__/video.mp4?quality=1080&episode=${ordinal}`,
                     hls_720: ordinal === 2 ? `${origin}/__fixtures__/hls/playlist.m3u8?quality=720` : `${origin}/__fixtures__/video.mp4?quality=720&episode=${ordinal}`, hls_480: null })),
@@ -195,11 +182,6 @@ test('two real browsers: seven-second wait, late catch-up, room controls, naviga
         const h = await viewer(1), g = await viewer(2);
         hostPage = h.page;
         await h.page.goto(`${origin}/together`);
-        console.log('Browser API configuration:', await h.page.evaluate(async () => {
-            const { getRoomServerUrl } = await import('/src/shared/watchRoom.ts');
-            return { base: getRoomServerUrl(), agent: navigator.userAgent };
-        }));
-
         // Current UI: Click Create room button on lobby page
         await h.page.getByRole('button', { name: 'Create room', exact: true }).click();
         const createDialog = h.page.getByRole('dialog', { name: 'New room' });
