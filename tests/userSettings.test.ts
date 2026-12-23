@@ -72,13 +72,13 @@ test('userSettings: per-account isolation prevents user A from reading or overwr
     const userB = await login(mf, 20);
     const userC = await login(mf, 30);
 
-    // 1. Initial GET for all users returns 404 SETTINGS_NOT_FOUND
+    // 1. Initial GET for all users returns empty settings
     for (const [name, token] of [['A', userA], ['B', userB], ['C', userC]] as const) {
       const getRes = await mf.dispatchFetch('http://localhost/api/v2/user/settings', {
         headers: { Origin: origin, Authorization: `Bearer ${token}` },
       });
-      assert.equal(getRes.status, 404, `User ${name} should have 404 initially`);
-      assert.equal((await getRes.json() as { code: string }).code, 'SETTINGS_NOT_FOUND');
+      assert.equal(getRes.status, 200, `User ${name} should have no settings initially`);
+      assert.deepEqual(await getRes.json(), { ok: true, settings: null });
     }
 
     // 2. User A saves settings
@@ -103,7 +103,8 @@ test('userSettings: per-account isolation prevents user A from reading or overwr
     const getBInitial = await mf.dispatchFetch('http://localhost/api/v2/user/settings', {
       headers: { Origin: origin, Authorization: `Bearer ${userB}` },
     });
-    assert.equal(getBInitial.status, 404);
+    assert.equal(getBInitial.status, 200);
+    assert.deepEqual(await getBInitial.json(), { ok: true, settings: null });
 
     // 5. User B saves distinct settings
     const settingsB = {
@@ -149,7 +150,8 @@ test('userSettings: per-account isolation prevents user A from reading or overwr
     const getCRes = await mf.dispatchFetch('http://localhost/api/v2/user/settings', {
       headers: { Origin: origin, Authorization: `Bearer ${userC}` },
     });
-    assert.equal(getCRes.status, 404);
+    assert.equal(getCRes.status, 200);
+    assert.deepEqual(await getCRes.json(), { ok: true, settings: null });
   } finally {
     await mf.dispose();
   }

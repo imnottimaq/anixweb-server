@@ -196,11 +196,12 @@ test('user settings: save and retrieve settings by authenticated profile session
   const mf = runtime();
   try {
     const userSession = await login(mf, 42);
-    // 1. Initial get should return 404 SETTINGS_NOT_FOUND
+    // 1. Initial get returns an empty settings response
     const initialGet = await mf.dispatchFetch('http://localhost/api/v2/user/settings', {
       headers: { Origin: origin, Authorization: `Bearer ${userSession}` }
     });
-    assert.equal(initialGet.status, 404);
+    assert.equal(initialGet.status, 200);
+    assert.deepEqual(await initialGet.json(), { ok: true, settings: null });
 
     // 2. Save settings
     const testPayload = { theme: 'dark', compactMode: true, volume: 80 };

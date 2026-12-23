@@ -884,8 +884,7 @@ export class RoomDirectory {
       const profileId = url.searchParams.get('profileId');
       if (!profileId) return json({ code: 'INVALID_PROFILE' }, 400);
       const settings = await this.ctx.storage.get(`settings:${profileId}`);
-      if (!settings) return json({ code: 'SETTINGS_NOT_FOUND' }, 404);
-      return json({ ok: true, settings });
+      return json({ ok: true, settings: settings ?? null });
     }
     if (url.pathname === '/user/settings' && request.method === 'POST') {
       const payload = await request.json() as { profileId?: number; data?: unknown };

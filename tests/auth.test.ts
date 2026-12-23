@@ -398,7 +398,8 @@ test('auth: profile spoofing denied - user identity is strictly bound to session
     const user2Get = await mf.dispatchFetch('http://localhost/api/v2/user/settings', {
       headers: { Origin: origin, Authorization: `Bearer ${user2Session}` },
     });
-    assert.equal(user2Get.status, 404); // User 2 has no settings saved!
+    assert.equal(user2Get.status, 200);
+    assert.deepEqual(await user2Get.json(), { ok: true, settings: null });
 
     // User 1 fetches settings: stored under User 1
     const user1Get = await mf.dispatchFetch('http://localhost/api/v2/user/settings', {
